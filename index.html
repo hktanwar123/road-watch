@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Road Watch</title>
+<style>
+html,body{margin:0;height:100%;background:#101c2c;color:#fff;font:16px system-ui,sans-serif;overflow:hidden}
+#scene,canvas{position:absolute;inset:0}
+video{position:absolute;right:8px;top:8px;width:32%;border:2px solid #52667f;z-index:2}
+#alert{position:absolute;left:0;top:0;width:66%;padding:12px;font-size:24px;font-weight:700;z-index:2}
+body.warn{background:#a81420}
+#bar{position:absolute;bottom:0;left:0;right:0;padding:12px 12px calc(12px + env(safe-area-inset-bottom));display:flex;gap:8px;z-index:2}
+button,label{flex:1;padding:14px;border:0;border-radius:8px;background:#ffc833;color:#101c2c;font:600 16px system-ui;text-align:center}
+input{display:none}
+</style>
+</head>
+<body>
+<div id="scene"></div>
+<div id="alert">Loading detector…</div>
+<video id="v" playsinline muted></video>
+<div id="bar">
+<button id="cam" disabled>Start camera</button>
+<label>Test a road video<input id="file" type="file" accept="video/*" disabled></label>
+</div>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.3/dist/coco-ssd.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/three@0.149.0/build/three.min.js"></script>
+<script>
+// real height (m), box width, box length, colour
+const KIND={person:[1.7,.6,.6,0xff8a3d],bicycle:[1.5,.6,1.7,0xff8a3d],motorcycle:[1.4,.8,2,0xff8a3d],car:[1.5,1.8,4,0x4fb3ff],bus:[3.1,2.5,10,0x9d7bff],truck:[3,2.5,8,0x9d7bff],dog:[.6,.4,.9,0x5ee08a],cow:[1.4,.8,2.2,0x5ee08a],horse:[1.6,.7,2.2,0x5ee08a]};
+const HFOV=65; // camera's wide-side angle; adjust to calibrate distance
+const $=id=>document.getElementById(id),v=$('v'),say=$('alert');
+let model,tracks=[],audio,lastBeep=0,speed=0,running=false;
+
+const R=new THREE.WebGLRenderer({alpha:true,antialias:true});
+R.setSize(innerWidth,innerHeight);$('scene').appendChild(R.domElement);
+const S=new THREE.Scene(),C=new THREE.PerspectiveCamera(60,innerWidth/innerHeight,.1,300);
+C.position.set(0,9,11);C.lookAt(0,0,-14);
+S.add(new THREE.GridHelper(200,100,0x52667f,0x2a3d57));
+function box(w,h,l,c,x,z){const m=new THREE.Mesh(new THREE.BoxGeometry(w,h,l),new THREE.MeshBasicMaterial({color:c}));m.position.set(x,h/2,z);m.add(new THREE.LineSegments(new THREE.EdgesGeometry(m.geometry),new THREE.LineBasicMaterial({color:0xffffff})));S.add(m);return m}
+box(1.8,1.4,4,0xffffff,0,2);
+box(.1,.02,60,0xffc833,-1.6,-30);box(.1,.02,60,0xffc833,1.6,-30);
+const draw=()=>R.render(S,C);draw();
+onresize=()=>{R.setSize(innerWidth,innerHeight);C.aspect=innerWidth/innerHeight;C.updateProjectionMatrix();draw()};
+
+function beep(){if(performance.now()-lastBeep<700)return;lastBeep=performance.now();
+const o=audio.createOscillator();o.frequency.value=1100;o.connect(audio.destination);o.start();o.stop(audio.currentTime+.25);navigator.vibrate&&navigator.vibrate(200)}
+
+function update(found){
+const now=v.currentTime,f=Math.max(v.videoWidth,v.videoHeight)/2/Math.tan(HFOV*Math.PI/360);
+const free=[...tracks],next=[];
+for(const p of found){
+const k=KIND[p.class];if(!k)continue;
+const [bx,,bw,bh]=p.bbox,z=Math.min(100,k[0]*f/bh),x=(bx+bw/2-v.videoWidth/2)*z/f;
+const i=free.findIndex(t=>t.name===p.class&&Math.abs(t.x-x)<2.5&&Math.abs(t.z-z)<Math.max(4,z*.3));
+let t=i<0?null:free.splice(i,1)[0];
+if(!t)t={name:p.class,x,z,closing:0,age:0,mesh:box(k[1],k[0],k[2],k[3],x,-z)};
+else{const dt=now-t.time;if(dt>0){const nz=t.z*.6+z*.4;t.closing=t.closing*.7+(t.z-nz)/dt*.3;t.z=nz;t.x=t.x*.6+x*.4}}
+t.time=now;t.age++;t.mesh.position.x=t.x;t.mesh.position.z=-t.z-k[2]/2;next.push(t)}
+free.forEach(t=>S.remove(t.mesh));tracks=next;
+// threat: in our lane and hitting soon, or closer than stopping distance
+const stop=speed>3?speed*1.5+speed*speed/10:0;
+let worst=null;
+for(const t of tracks){
+if(t.age<3||Math.abs(t.x)>1.6)continue;
+const ttc=t.closing>1?t.z/t.closing:99;
+if((ttc<3||t.z<stop)&&(!worst||t.z<worst.z))worst=t}
+document.body.classList.toggle('warn',!!worst);
+if(worst){say.textContent=`Brake: ${worst.name} ${Math.round(worst.z)} m`;beep()}
+else{const n=tracks.filter(t=>Math.abs(t.x)<=1.6).sort((a,b)=>a.z-b.z)[0];say.textContent=n?`${n.name} ahead, ${Math.round(n.z)} m`:'No object detected ahead'}
+draw()}
+
+async function loop(){
+if(v.readyState>=2&&!v.paused){try{update(await model.detect(v,15,.5))}catch(e){say.textContent='Detection stopped: '+e.message}}
+requestAnimationFrame(loop)}
+
+async function start(){
+audio=audio||new AudioContext();tracks.forEach(t=>S.remove(t.mesh));tracks=[];
+await v.play();if(!running){running=true;loop()}
+navigator.wakeLock&&navigator.wakeLock.request('screen').catch(()=>{})}
+
+$('cam').onclick=async()=>{try{
+v.srcObject=await navigator.mediaDevices.getUserMedia({video:{facingMode:'environment',width:{ideal:1280}}});
+await start();
+navigator.geolocation.watchPosition(p=>speed=p.coords.speed||0,()=>{},{enableHighAccuracy:true})
+}catch(e){say.textContent='Camera blocked. Open this page over https and allow camera access.'}};
+$('file').onchange=async e=>{if(!e.target.files[0])return;v.srcObject=null;v.src=URL.createObjectURL(e.target.files[0]);v.loop=true;speed=0;await start()};
+
+cocoSsd.load({base:'lite_mobilenet_v2'}).then(m=>{model=m;$('cam').disabled=$('file').disabled=false;say.textContent='Ready'})
+.catch(()=>say.textContent='Detector did not load. Check your internet and reload.');
+</script>
+</body>
+</html>
