@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta http-equiv="Cache-Control" content="no-cache">
+<title>Road Watch v3</title>
+<style>
+html,body{margin:0;height:100%;background:#e9edf2;color:#17202b;font:15px system-ui,sans-serif;overflow:hidden}
+body{display:flex;flex-direction:column}
+#pip{height:32%;background:#000;position:relative;flex:none}
+video,#ov{position:absolute;inset:0;width:100%;height:100%;object-fit:contain}
+#alert{padding:10px 14px;font-size:22px;font-weight:700;background:#fff;transition:background .2s}
+#alert.care{background:#ffb020}#alert.warn{background:#e0202e;color:#fff}
+#info{font-size:13px;font-weight:400}
+#scene{flex:1;min-height:0}#scene canvas{display:block}
+#bar{padding:8px 12px calc(8px + env(safe-area-inset-bottom));background:#fff;display:flex;gap:8px;flex-wrap:wrap}
+button,label.b{flex:1;padding:12px;border:0;border-radius:24px;background:#17202b;color:#fff;font:600 15px system-ui;text-align:center}
+#file{display:none}#adj{width:100%}
+</style>
+</head>
+<body>
+<div id="pip"><video id="v" playsinline muted></video><canvas id="ov"></canvas></div>
+<div id="alert"><span id="say">Loading detector…</span><div id="info">v3</div></div>
+<div id="scene"></div>
+<div id="bar">
+<input id="adj" type="range" min="0.5" max="1.8" step="0.05" value="1" aria-label="Distance correction">
+<button id="cam" disabled>Start camera</button>
+<label class="b">Test a road video<input id="file" type="file" accept="video/*" disabled></label>
+</div>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.3/dist/coco-ssd.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/three@0.149.0/build/three.min.js"></script>
+<script>
+// height, width, length (m), colour
+const KIND={person:[1.7,.6,.5,0x5a6b80],bicycle:[1.5,.6,1.7,0x5a6b80],motorcycle:[1.4,.7,2,0x44546a],car:[1.5,1.8,4.2,0x8d99a8],bus:[3.1,2.5,10,0x7d8a9c],truck:[3,2.5,8,0x7d8a9c],dog:[.6,.4,.9,0x8a6b4f],cow:[1.4,.8,2.2,0x8a6b4f],horse:[1.6,.7,2.2,0x8a6b4f]};
+const HFOV=65,$=id=>document.getElementById(id),v=$('v'),ov=$('ov'),crop=document.createElement('canvas');
+let model,tracks=[],audio,lastBeep=0,lastSay=0,speed=0,running=false,adj=1,last=0;
+try{adj=+localStorage.getItem('adj')||1}catch(e){}
+$('adj').value=adj;$('adj').oninput=e=>{adj=+e.target.value;try{localStorage.setItem('adj',adj)}catch(x){}};
+
+const R=new THREE.WebGLRenderer({antialias:true});R.setPixelRatio(Math.min(devicePixelRatio,2));R.shadowMap.enabled=true;$('scene').appendChild(R.domElement);
+const S=new THREE.Scene();S.background=new THREE.Color(0xe9edf2);S.fog=new THREE.Fog(0xe9edf2,45,110);
+const C=new THREE.PerspectiveCamera(50,1,.1,300);C.position.set(0,7,12);C.lookAt(0,0,-10);
+S.add(new THREE.HemisphereLight(0xffffff,0x8a93a0,.85));
+const sun=new THREE.DirectionalLight(0xffffff,.55);sun.position.set(8,20,6);sun.castShadow=true;
+Object.assign(sun.shadow.camera,{left:-20,right:20,top:40,bottom:-40});S.add(sun);
+const mat=c=>new THREE.MeshStandardMaterial({color:c,roughness:.45,metalness:.25});
+function mesh(geo,c,x,y,z,parent){const m=new THREE.Mesh(geo,mat(c));m.position.set(x,y,z);m.castShadow=true;parent.add(m);return m}
+const flat=(w,l,c,x,y,z)=>{const m=mesh(new THREE.BoxGeometry(w,.02,l),c,x,y,z,S);m.castShadow=false;m.receiveShadow=true;return m};
+flat(11,260,0xc3cad3,0,-.02,-100);flat(.15,260,0xffffff,-5.3,.01,-100);flat(.15,260,0xffffff,5.3,.01,-100);
+const dashes=[];for(let i=0;i<30;i++)for(const x of[-1.75,1.75])dashes.push(flat(.14,3,0xffffff,x,.01,8-i*7));
+const lane=flat(3.2,30,0x3e8bff,0,0,-17);lane.material.transparent=true;lane.material.opacity=.22;
+
+// side profile (front is positive), extruded to the vehicle width
+function prism(pts,w,c,g){const s=new THREE.Shape();pts.forEach((p,i)=>i?s.lineTo(...p):s.moveTo(...p));
+const geo=new THREE.ExtrudeGeometry(s,{depth:w-.16,bevelSize:.08,bevelThickness:.08,bevelSegments:3});geo.translate(0,0,-(w-.16)/2);geo.rotateY(Math.PI/2);return mesh(geo,c,0,0,0,g)}
+function wheels(g,xs,zs,r){for(const x of xs)for(const z of zs){mesh(new THREE.CylinderGeometry(r,r,.24,20),0x15181d,x,r,z,g).rotation.z=Math.PI/2;mesh(new THREE.CylinderGeometry(r*.55,r*.55,.26,12),0xb8c0ca,x,r,z,g).rotation.z=Math.PI/2}}
+function vehicle(name,[h,w,l,c]){const g=new THREE.Group(),a=l/2;let body;
+if(name==='car'){body=prism([[-a,.35],[a,.35],[a,.72],[a*.5,.9],[-a*.75,.98],[-a,.85]],w,c,g);prism([[-a*.72,.95],[a*.45,.9],[a*.1,1.45],[-a*.45,1.48]],w*.86,0x222c3a,g);wheels(g,[-w/2,w/2],[-a*.62,a*.62],.34)}
+else if(name==='bus'||name==='truck'){body=prism([[-a,.6],[a*.55,.6],[a*.55,h],[-a,h]],w,c,g);prism([[a*.6,.6],[a,.6],[a,h*.6],[a*.85,h*.82],[a*.6,h*.82]],w*.96,c,g);wheels(g,[-w/2,w/2],[-a*.65,a*.65],.5)}
+else if(name==='person'){body=mesh(new THREE.CapsuleGeometry(.25,.8,6,12),c,0,.9,0,g);mesh(new THREE.SphereGeometry(.18,16,12),c,0,1.62,0,g)}
+else if(name==='motorcycle'||name==='bicycle'){wheels(g,[0],[-.65,.65],.34);body=prism([[-.6,.5],[.6,.6],[.4,.9],[-.5,.85]],.35,c,g);mesh(new THREE.CapsuleGeometry(.2,.45,6,12),0x3e4b5e,0,1.25,.05,g);mesh(new THREE.SphereGeometry(.17,16,12),0x3e4b5e,0,1.72,0,g)}
+else{body=mesh(new THREE.BoxGeometry(w,h*.45,l*.7),c,0,h*.65,0,g);mesh(new THREE.BoxGeometry(w*.5,h*.3,.45),c,0,h*.9,-a*.8,g);for(const x of[-w*.35,w*.35])for(const z of[-a*.5,a*.5])mesh(new THREE.BoxGeometry(.12,h*.45,.12),c,x,h*.22,z,g)}
+g.userData={body,c};S.add(g);return g}
+vehicle('car',[1.5,1.8,4.2,0xc8102e]).position.z=2;
+
+function resize(){const e=$('scene'),w=e.clientWidth,h=e.clientHeight;R.setSize(w,h);C.aspect=w/h;C.updateProjectionMatrix()}
+onresize=resize;resize();
+function frame(t){const dt=Math.min(.05,(t-last)/1000);last=t;
+for(const d of dashes){d.position.z+=speed*dt;if(d.position.z>12)d.position.z-=210}
+for(const k of tracks){k.mesh.position.x+=(k.x-k.mesh.position.x)*.15;k.mesh.position.z+=(-k.z-k.l/2-k.mesh.position.z)*.15}
+R.render(S,C);requestAnimationFrame(frame)}
+requestAnimationFrame(frame);
+
+function beep(){if(performance.now()-lastBeep<700)return;lastBeep=performance.now();const o=audio.createOscillator();o.frequency.value=1100;o.connect(audio.destination);o.start();o.stop(audio.currentTime+.25);navigator.vibrate&&navigator.vibrate(200)}
+function speak(m){if(performance.now()-lastSay<3500)return;lastSay=performance.now();speechSynthesis.speak(new SpeechSynthesisUtterance(m))}
+const iou=(a,b)=>{const w=Math.max(0,Math.min(a[0]+a[2],b[0]+b[2])-Math.max(a[0],b[0])),h=Math.max(0,Math.min(a[1]+a[3],b[1]+b[3])-Math.max(a[1],b[1]));return w*h/(a[2]*a[3]+b[2]*b[3]-w*h)};
+// second pass on the zoomed centre picks up distant objects sooner
+async function detect(){const W=v.videoWidth,H=v.videoHeight,all=await model.detect(v,20,.45);
+crop.width=W/2;crop.height=H/2;crop.getContext('2d').drawImage(v,W/4,H/4,W/2,H/2,0,0,W/2,H/2);
+for(const p of await model.detect(crop,10,.45)){const [x,y,w,h]=p.bbox;if(x<4||x+w>W/2-4)continue;p.bbox=[x+W/4,y+H/4,w,h];if(!all.some(q=>iou(p.bbox,q.bbox)>.35))all.push(p)}
+return all.filter(p=>KIND[p.class])}
+
+function drop(t){S.remove(t.mesh);if(t.line){S.remove(t.line);t.line.geometry.dispose()}}
+function update(found){
+const now=v.currentTime,W=v.videoWidth,f=Math.max(W,v.videoHeight)/2/Math.tan(HFOV*Math.PI/360),free=[...tracks],next=[];
+for(const p of found){const k=KIND[p.class],[bx,,bw,bh]=p.bbox,z=Math.min(100,adj*k[0]*f/bh),x=(bx+bw/2-W/2)*z/f;
+const i=free.findIndex(t=>t.name===p.class&&Math.abs(t.x-x)<2.5&&Math.abs(t.z-z)<Math.max(5,z*.35));
+let t=i<0?null:free.splice(i,1)[0];
+if(!t){t={name:p.class,x,z,l:k[2],vx:0,closing:0,age:0,time:now,mesh:vehicle(p.class,k)};t.mesh.position.set(x,0,-z-k[2]/2)}
+else{const dt=now-t.time;if(dt>0){const nz=t.z*.6+z*.4,nx=t.x*.6+x*.4;t.closing=t.closing*.7+(t.z-nz)/dt*.3;t.vx=t.vx*.7+(nx-t.x)/dt*.3;t.z=nz;t.x=nx}}
+t.time=now;t.age++;t.miss=0;t.box=p.bbox;next.push(t)}
+// keep briefly hidden objects so they do not flicker
+for(const t of free){if(t.age>2&&++t.miss<4){t.box=null;next.push(t)}else drop(t)}
+tracks=next;
+const stop=speed>3?speed*1.5+speed*speed/10:0;let top=null;
+for(const t of tracks){const ttc=t.closing>1?t.z/t.closing:99,inLane=Math.abs(t.x)<=1.6;
+const cut=!inLane&&t.x*t.vx<0&&Math.abs(t.vx)>.6&&Math.abs(t.x+t.vx*2.5)<=1.6&&t.z-t.closing*2.5<30;
+t.level=t.age<3?0:inLane&&(ttc<2.5||t.z<stop)?2:(inLane&&ttc<4)||cut?1:0;t.cut=cut;
+const col=[0x3e8bff,0xffa000,0xe0202e][t.level];t.mesh.userData.body.material.color.set(t.level?col:t.mesh.userData.c);
+if(t.line){S.remove(t.line);t.line.geometry.dispose();t.line=null}
+if(t.age>3&&(Math.abs(t.vx)>.5||Math.abs(t.closing)>1.5)){t.line=new THREE.Line(new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(t.x,.1,-t.z),new THREE.Vector3(t.x+t.vx*2,.1,-Math.max(0,t.z-t.closing*2))]),new THREE.LineBasicMaterial({color:col}));S.add(t.line)}
+if(t.level&&(!top||t.level>top.level||(t.level===top.level&&t.z<top.z)))top=t}
+ov.width=W;ov.height=v.videoHeight;const g=ov.getContext('2d'),u=W/400;g.lineWidth=2*u;g.font=`bold ${13*u}px system-ui`;
+for(const t of tracks){if(!t.box)continue;const col=['#3e8bff','#ffa000','#e0202e'][t.level],[x,y,w,h]=t.box,s=`${t.name} ${Math.round(t.z)}m`;g.strokeStyle=g.fillStyle=col;g.strokeRect(x,y,w,h);g.fillRect(x,y-16*u,g.measureText(s).width+6*u,16*u);g.fillStyle='#fff';g.fillText(s,x+3*u,y-4*u)}
+$('alert').className=top?['','care','warn'][top.level]:'';
+if(top){const where=top.cut?`cutting in from ${top.x<0?'left':'right'}`:'ahead';$('say').textContent=`${top.level>1?'Brake':'Careful'}: ${top.name} ${where}`;speak($('say').textContent);if(top.level>1)beep()}
+else $('say').textContent=tracks.length?`Tracking ${tracks.length}`:'No object detected'}
+
+async function loop(){const t0=performance.now();
+if(v.readyState>=2&&!v.paused){try{update(await detect());$('info').textContent=`v3, ${(1000/(performance.now()-t0)).toFixed(1)} scans per second, ${Math.round(speed*3.6)} km/h`}catch(e){$('say').textContent='Detection stopped: '+e.message}}
+requestAnimationFrame(loop)}
+async function start(){audio=audio||new AudioContext();tracks.forEach(drop);tracks=[];speechSynthesis.speak(new SpeechSynthesisUtterance('Road watch on'));
+await v.play();if(!running){running=true;loop()}navigator.wakeLock&&navigator.wakeLock.request('screen').catch(()=>{})}
+$('cam').onclick=async()=>{try{v.srcObject=await navigator.mediaDevices.getUserMedia({video:{facingMode:'environment',width:{ideal:1280}}});await start();
+navigator.geolocation.watchPosition(p=>speed=p.coords.speed||0,()=>{},{enableHighAccuracy:true})}catch(e){$('say').textContent='Camera blocked. Allow camera access and try again.'}};
+$('file').onchange=async e=>{if(!e.target.files[0])return;v.srcObject=null;v.src=URL.createObjectURL(e.target.files[0]);v.loop=true;speed=0;await start()};
+cocoSsd.load({base:'lite_mobilenet_v2'}).then(m=>{model=m;$('cam').disabled=$('file').disabled=false;$('say').textContent='Ready'}).catch(()=>$('say').textContent='Detector did not load. Check internet and reload.');
+</script>
+</body>
+</html>
